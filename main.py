@@ -12,6 +12,7 @@ from typing import List, Dict, Any, Optional
 from collections import OrderedDict
 import logging
 import os
+import re
 import sys
 import json
 import tarfile
@@ -118,6 +119,22 @@ class BatchResponse(BaseModel):
     results: List[MoleculeResult]
     processing_time: float
     model_count: int
+    # Provenance of the weights that produced these predictions, so a stored
+    # result records what generated it and comparing two runs is a diff rather
+    # than an investigation.
+    #   model_revision — the commit of the weights snapshot this process loaded,
+    #                    or None when the backend has no revision (S3/Azure).
+    #   n_heads        — how many prediction fields this boot serves, counted
+    #                    from a probe molecule at startup.
+    # Both are logged at boot with the same values. Additive and optional: a
+    # caller that ignores them is unaffected.
+    model_revision: Optional[str] = None
+    n_heads: Optional[int] = None
+
+# What this boot is serving, resolved once at startup and stamped on every
+# /addie/process response. Unknown stays None — never a guess.
+MODEL_REVISION: Optional[str] = None
+N_HEADS: Optional[int] = None
 
 # Global variables for models
 MODELS = {}
@@ -154,8 +171,33 @@ def ensure_hf_root() -> str:
     if _HF_ROOT is None:
         from huggingface_hub import snapshot_download
         _HF_ROOT = snapshot_download(repo_id=HF_MODEL_REPO, repo_type='model')
-        logging.info(f"Weights ready from Hugging Face {HF_MODEL_REPO} at {_HF_ROOT}")
+        logging.info(
+            f"Weights ready from Hugging Face {HF_MODEL_REPO} at {_HF_ROOT} "
+            f"(revision {resolve_model_revision() or 'unknown'})"
+        )
     return _HF_ROOT
+
+
+def resolve_model_revision() -> Optional[str]:
+    """The revision of the weights this process loaded, or None if unknowable.
+
+    Only the Hugging Face backend carries one. `snapshot_download` resolves a
+    ref to a commit and materializes it at `<cache>/<repo>/snapshots/<commit>`,
+    so the snapshot directory name IS the commit — no extra network call, and it
+    reports the snapshot actually on disk rather than whatever `main` points at
+    now, which is the distinction that matters for a cached boot.
+
+    S3 and Azure address weights by key with no version attached, so there is
+    nothing honest to report for them.
+    """
+    if STORAGE_BACKEND != 'HF' or not _HF_ROOT:
+        return None
+    path = os.path.normpath(_HF_ROOT)
+    if os.path.basename(os.path.dirname(path)) != 'snapshots':
+        # Not the hub cache layout (e.g. a local_dir checkout) — don't guess.
+        return None
+    candidate = os.path.basename(path)
+    return candidate if re.fullmatch(r'[0-9a-f]{7,64}', candidate) else None
 
 # Azure configuration
 AZURE_BLOB_CLIENT = None
@@ -1158,6 +1200,7 @@ def process_molecule(molecule: Molecule, include_descriptors: bool, include_conf
 @app.on_event("startup")
 async def startup_event():
     """Load models on startup"""
+    global MODEL_REVISION, N_HEADS
     logger.info("Starting ADDIE Models Service...")
     logger.info(f"Storage backend: {STORAGE_BACKEND}")
 
@@ -1184,17 +1227,34 @@ async def startup_event():
     # Service is ready regardless of model loading status
     logger.info("ADDIE Models Service is ready and healthy")
 
-    # Quick self-test for hepatotoxicity availability to surface issues early
+    # One probe molecule does two jobs: it counts the prediction heads this boot
+    # will actually serve, and it surfaces a missing hepatotoxicity model early.
+    probe = None
     try:
+        probe = process_molecule(
+            Molecule(id="boot-probe", smiles="CCO"),
+            include_descriptors=False, include_confidence=False, enhanced_mode=True,
+        )
+        N_HEADS = len(probe.predictions)
+    except Exception as se:
+        logger.error(f"Boot probe failed, head count unknown: {se}")
+
+    # Stamp what this boot is serving. A stale cached snapshot serves fewer heads
+    # and silently drops endpoints; with the revision and the head count in the
+    # log and in every response, that shows up as a diff instead of archaeology.
+    MODEL_REVISION = resolve_model_revision()
+    logger.info(
+        f"Serving weights: revision={MODEL_REVISION or 'unknown'} "
+        f"n_heads={N_HEADS if N_HEADS is not None else 'unknown'} "
+        f"backend={STORAGE_BACKEND}"
+    )
+
+    if probe is not None:
         if 'hepatotoxicity' in MODELS:
-            test_mol = Molecule(id="selftest", smiles="CCO")
-            res = process_molecule(test_mol, include_descriptors=False, include_confidence=False, enhanced_mode=True)
-            val = res.predictions.get('hepatotoxicity_probability')
-            logger.info(f"Hepatotoxicity self-test: value={val}, error={res.error}")
+            val = probe.predictions.get('hepatotoxicity_probability')
+            logger.info(f"Hepatotoxicity self-test: value={val}, error={probe.error}")
         else:
             logger.warning(f"Hepatotoxicity model not loaded: {MODEL_ERRORS.get('hepatotoxicity', 'unknown reason')}")
-    except Exception as se:
-        logger.error(f"Hepatotoxicity self-test failed: {se}")
 
 @app.get("/")
 async def root():
@@ -1319,7 +1379,9 @@ async def process_batch(request: BatchRequest):
     response = BatchResponse(
         results=results,
         processing_time=processing_time,
-        model_count=len(MODELS) + tdc_count
+        model_count=len(MODELS) + tdc_count,
+        model_revision=MODEL_REVISION,
+        n_heads=N_HEADS,
     )
 
     logger.info(f"Returning response with {len(response.results)} results")

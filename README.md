@@ -46,6 +46,15 @@ curl -s -X POST http://localhost:8025/addie/process \
 | GET | `/models` | List loaded model endpoints |
 | POST | `/addie/process` | Predict ADMET for a batch of molecules (up to 100) |
 
+Every `/addie/process` response carries the provenance of the weights behind it:
+
+| Field | Meaning |
+|---|---|
+| `model_revision` | Commit of the weights snapshot this process loaded. `null` when the backend has no revision (`S3`, `AZURE`). |
+| `n_heads` | How many prediction fields this boot serves, counted from a probe molecule at startup. |
+
+The same two values are logged once at boot (`Serving weights: revision=… n_heads=…`). A cached Hugging Face snapshot does not refresh mid-run, and a stale one serves fewer heads while still reporting healthy — recording these two fields alongside a result makes that a diff rather than an investigation.
+
 ## Configuration
 
 | Env var | Default | Effect |

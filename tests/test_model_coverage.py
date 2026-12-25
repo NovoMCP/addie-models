@@ -241,7 +241,28 @@ def main() -> int:
     if health is not None:
         print(f"\nresponse model_count: {health}")
 
-    if missing or bad_values:
+    # Weights provenance. `model_revision` may legitimately be absent (S3/Azure
+    # backends have no revision), so it is reported, not asserted. `n_heads` is
+    # counted at boot and must agree with what this response actually carries —
+    # a mismatch means the stamp has drifted from the payload and a fixture
+    # recorded against it would be wrong.
+    stamp_errors = []
+    revision = data.get("model_revision")
+    n_heads = data.get("n_heads")
+    print(f"weights revision:     {revision if revision else 'unknown (no revision for this backend)'}")
+    print(f"n_heads (stamped):    {n_heads if n_heads is not None else 'unknown'}")
+    if n_heads is None:
+        stamp_errors.append("n_heads missing from the response — boot probe did not run")
+    elif n_heads != len(present):
+        stamp_errors.append(
+            f"n_heads={n_heads} disagrees with this response's {len(present)} prediction fields"
+        )
+    if stamp_errors:
+        print(f"STAMP ({len(stamp_errors)}):")
+        for why in stamp_errors:
+            print(f"  - {why}")
+
+    if missing or bad_values or stamp_errors:
         print("\nFAIL")
         return 1
     print("\nPASS")
