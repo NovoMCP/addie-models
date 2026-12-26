@@ -55,6 +55,29 @@ curl -s -X POST http://localhost:8025/addie/process \
 | `PORT` | `8025` | HTTP port |
 | `MODEL_PREFIX` | `production/` | Base-model key prefix within the weights store |
 | `MODEL_BUCKET` | — | S3 bucket (only when `STORAGE_BACKEND=S3`) |
+| `TDC_USE_GIN` | `true` | Include the 300-dim GIN embedding in the TDC feature vector |
+| `GIN_CHECKPOINT_PATH` | — | Path to a cached `gin_supervised_masking_pre_trained.pth` (see below) |
+
+### The GIN checkpoint
+
+Nine TDC heads are MapLight+GIN models trained on a 2874-feature vector whose last
+300 dimensions are a GIN supervised-masking graph embedding. `dgllife` fetches that
+checkpoint from `data.dgl.ai`, **which no longer resolves — the whole `dgl.ai` domain
+is NXDOMAIN.** Without the checkpoint the featurizer emits 2574 features and CatBoost
+rejects the pool (`Feature 2574 is present in model but not in pool`), so those heads
+and everything aggregating them return null while `/health` still reports healthy.
+
+If you have a copy of `gin_supervised_masking_pre_trained.pth` (7,454,321 bytes,
+sha256 `a43274c2…b54fb8`), point `GIN_CHECKPOINT_PATH` at it:
+
+```bash
+GIN_CHECKPOINT_PATH=~/.cache/addie-models/gin_supervised_masking_pre_trained.pth \
+  python main.py
+```
+
+It is also picked up automatically from the working directory or from beside the
+module. With no copy available the service still boots and logs why those endpoints
+are unavailable — it does not substitute a zero embedding.
 
 ## Model coverage
 
