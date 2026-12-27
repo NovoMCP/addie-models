@@ -1,9 +1,9 @@
 # addie-models — ADMET prediction service
 FROM python:3.11-slim
 
-# buildx sets TARGETARCH. CPU service — builds multi-arch in CI. Most deps are
-# pure-Python / have aarch64 wheels; the one arch-conditional is DGL (see below).
-ARG TARGETARCH
+# CPU service — builds multi-arch in CI. Every dependency is pure-Python or
+# publishes an aarch64 wheel on PyPI, DGL included, so nothing here branches on
+# the target architecture.
 
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive
@@ -32,7 +32,7 @@ RUN pip3 install --no-cache-dir \
     catboost>=1.2.0
 
 # Install PyTorch CPU version separately
-# torch 2.1.x + torchdata 0.7.1: required by dgl 2.2.0's graphbolt (see below).
+# torch 2.1.x + torchdata 0.7.1: required by dgl 2.1.0's graphbolt (see below).
 RUN pip3 install --no-cache-dir torch==2.1.2 --index-url https://download.pytorch.org/whl/cpu
 RUN pip3 install --no-cache-dir torchdata==0.7.1
 
@@ -47,19 +47,23 @@ RUN pip3 install --no-cache-dir "chemprop==2.2.3" "lightning==2.6.5"
 # Required by CatBoost SOTA models trained with 2873-dim features (2573 base + 300 GIN)
 # Must match the benchmark: dgllife.model.load_pretrained('gin_supervised_masking')
 #
-# ARCH NOTE: dgl 2.1.0 has an x86 PyPI wheel but NO linux-aarch64 build anywhere.
-# DGL's own index only ships aarch64 for 2.2.0/2.2.1 (torch-2.1). So arm64 must
-# use dgl 2.2.0 — a version bump from the pinned x86 2.1.0. GIN-embedding parity
-# checked 2026-10-09 via dgllife load_pretrained('gin_supervised_masking'):
-# arm64 dgl 2.2.0 vs x86 dgl 2.4.0 (same pretrained weights) — CCO + aspirin
-# sum/L2 agree to ~1e-6, first-8 identical to 6 decimals. The x86 build pinned
-# here is 2.1.0 (same weights + GIN math), so parity is expected to carry but was
-# NOT run head-to-head against 2.1.0 — do that run if you want the exact match.
-RUN if [ "$TARGETARCH" = "arm64" ]; then \
-      pip3 install --no-cache-dir dgl==2.2.0 -f https://data.dgl.ai/wheels/torch-2.1/repo.html ; \
-    else \
-      pip3 install --no-cache-dir dgl==2.1.0 ; \
-    fi && \
+# ARCH NOTE: one version from PyPI on both architectures. The earlier arm64
+# branch installed dgl 2.2.0 from `-f https://data.dgl.ai/wheels/torch-2.1/`,
+# on the premise that 2.1.0 had "NO linux-aarch64 build anywhere". PyPI does
+# publish one: dgl-2.1.0-cp311-cp311-manylinux2014_aarch64.whl (7,443,820
+# bytes, not yanked), and it carries libgraphbolt_pytorch_2.1.2.so, matching
+# the torch 2.1.2 pinned above — the same graphbolt constraint the x86 build
+# satisfies. That makes the DGL index unnecessary, which matters because
+# data.dgl.ai no longer resolves (see #6), so the old arm64 branch cannot
+# complete a build today.
+#
+# The two architectures now install identical versions, so the 2.2.0-vs-2.1.0
+# skew the old note called out is gone, and with it the caveat that the
+# 2026-10-09 GIN-embedding parity run (arm64 2.2.0 vs x86 2.4.0, CCO + aspirin
+# agreeing to ~1e-6) was never checked head-to-head against the pinned 2.1.0.
+# What this change still needs is one arm64 build that imports dgl and loads
+# gin_supervised_masking — the wheel's contents were checked, not executed.
+RUN pip3 install --no-cache-dir dgl==2.1.0 && \
     pip3 install --no-cache-dir "dgllife>=0.3.2"
 
 # Create working directory
