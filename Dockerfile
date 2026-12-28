@@ -61,10 +61,19 @@ RUN pip3 install --no-cache-dir "chemprop==2.2.3" "lightning==2.6.5"
 # skew the old note called out is gone, and with it the caveat that the
 # 2026-10-09 GIN-embedding parity run (arm64 2.2.0 vs x86 2.4.0, CCO + aspirin
 # agreeing to ~1e-6) was never checked head-to-head against the pinned 2.1.0.
-# What this change still needs is one arm64 build that imports dgl and loads
-# gin_supervised_masking — the wheel's contents were checked, not executed.
+# The import below executes that on both architectures, so the wheel is now
+# loaded rather than listed. load_pretrained('gin_supervised_masking') still
+# isn't covered: its checkpoint lives on the same dead host, which is what #6
+# fixes. Once a cached checkpoint lands, this is the place to load it too.
 RUN pip3 install --no-cache-dir dgl==2.1.0 && \
     pip3 install --no-cache-dir "dgllife>=0.3.2"
+
+# Load the wheels rather than trust them. graphbolt picks its native library by
+# the literal torch version string, so a torch/dgl skew is a load-time link
+# error: this import either resolves or the build stops here, on the real
+# architecture, instead of failing at a user's first ADMET request. arm64-check
+# runs this on every pull request; docker-publish runs it again per manifest.
+RUN python3 -c "import dgl, dgl.graphbolt; print('dgl', dgl.__version__, 'graphbolt loaded')"
 
 # Create working directory
 WORKDIR /app
