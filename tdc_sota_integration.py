@@ -729,6 +729,10 @@ class MolecularFeaturizer:
         original_download = dgllife_pretrain.download
 
         def download_or_use_cached(url, path=None, **kwargs):
+            # dgllife always passes `path`; the fallback is defensive only. It
+            # assumes a file path, so were a future dgllife to pass a DIRECTORY
+            # the is_file() test below would be false and the copy would land on
+            # the directory's own name.
             destination = Path(path) if path else Path(str(url).rsplit('/', 1)[-1])
             if destination.is_file() and destination.stat().st_size > 0:
                 logger.info(f"Using GIN checkpoint already at {destination}")
@@ -739,6 +743,12 @@ class MolecularFeaturizer:
                     shutil.copyfile(cached, destination)
                 logger.info(f"Seeded GIN checkpoint at {destination} from {cached}")
                 return
+            # Nothing cached: fall through to the real download. `_get_dgl_url`
+            # reads DGL_REPO before falling back to the dead host, so pointing
+            # that at a mirror which reproduces the `dgllife/pre_trained/` path
+            # works here untouched — and fixes every other dgllife asset too,
+            # not just this one. A cached copy wins over a mirror on purpose:
+            # it is cheaper and it is the only route an offline install has.
             return original_download(url, path=path, **kwargs)
 
         dgllife_pretrain.download = download_or_use_cached
@@ -767,7 +777,8 @@ class MolecularFeaturizer:
                 logger.warning(
                     f"Failed to load GIN model: {e}. The GIN embedding is 300 of the "
                     f"2874 features the MapLight+GIN heads were trained on, so those "
-                    f"endpoints will return null. See GIN_CHECKPOINT_PATH in the README."
+                    f"endpoints will return null. Point GIN_CHECKPOINT_PATH at a cached "
+                    f"checkpoint, or DGL_REPO at a mirror — see the README."
                 )
                 self.use_gin = False
                 return None

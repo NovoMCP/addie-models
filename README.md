@@ -57,6 +57,7 @@ curl -s -X POST http://localhost:8025/addie/process \
 | `MODEL_BUCKET` | — | S3 bucket (only when `STORAGE_BACKEND=S3`) |
 | `TDC_USE_GIN` | `true` | Include the 300-dim GIN embedding in the TDC feature vector |
 | `GIN_CHECKPOINT_PATH` | — | Path to a cached `gin_supervised_masking_pre_trained.pth` (see below) |
+| `DGL_REPO` | `https://data.dgl.ai/` | Root dgllife downloads from; point at a mirror (see below) |
 
 ### The GIN checkpoint
 
@@ -78,6 +79,30 @@ GIN_CHECKPOINT_PATH=~/.cache/addie-models/gin_supervised_masking_pre_trained.pth
 It is also picked up automatically from the working directory or from beside the
 module. With no copy available the service still boots and logs why those endpoints
 are unavailable — it does not substitute a zero embedding.
+
+**If a mirror exists, use `DGL_REPO` instead.** `dgl.data.utils._get_dgl_url` reads
+that variable before falling back to the dead host and simply concatenates it with
+the asset's own path, so a mirror only redirects if it reproduces
+`dgllife/pre_trained/` under its root — on Hugging Face,
+`DGL_REPO=https://huggingface.co/<org>/<repo>/resolve/main/` with the file stored at
+`dgllife/pre_trained/gin_supervised_masking.pth`. Laid out that way one variable
+covers every other dgllife asset, not just this checkpoint.
+
+A cached checkpoint wins over a mirror, deliberately: it is cheaper, and it is the
+only route an offline or air-gapped install has.
+
+**Provenance.** These weights are the checkpoint from
+[snap-stanford/pretrain-gnns](https://github.com/snap-stanford/pretrain-gnns)
+(Hu et al., *Strategies for Pre-training Graph Neural Networks*, ICLR 2020), **MIT**,
+at `chem/model_gin/supervised_masking.pth` — 7,452,448 bytes, sha256
+`375cd40af9f21d2a92ed1acbdea9efad14254c36703bb0e3a7e433e09e624ce1`. The file
+dgl-lifesci hosted is a renamed repack of exactly those tensors wrapped in
+`model_state_dict`, so it is 1,873 bytes larger and shares no key names — a checksum
+comparison proves nothing, but pairing the tensors by dtype, shape and exact value
+matches all 57 with none left over. `load_state_dict` on the upstream file fails on
+every key, so fetching from upstream needs a key-translation step; dgl-lifesci itself
+is Apache-2.0, but redistribution of the weights is governed by the upstream MIT
+licence.
 
 ## Model coverage
 
