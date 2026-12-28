@@ -1,0 +1,87 @@
+# gin-checkpoint — rebuild the GIN checkpoint from its MIT upstream and prove it
+# loads into the model dgllife actually declares.
+#
+# Why this exists: nine TDC heads call load_pretrained('gin_supervised_masking'),
+# which fetches from data.dgl.ai — a host that no longer resolves, so those
+# embeddings have been unavailable since it went down (#6, #7). The weights are
+# not lost: dgllife repackaged them from snap-stanford/pretrain-gnns, which is
+# MIT-licensed and still publishes them. scripts/build_gin_checkpoint.py renames
+# the upstream keys to dgllife's and loads the result with strict=True.
+#
+# The strict load is the whole assertion. There is no published checksum for the
+# file dgllife served, so nothing can be verified by hash; but a wrong key map
+# cannot load strictly into dgllife's GIN, and the forward pass then shows the
+# weights produce a finite, non-zero 300-wide embedding rather than the zeros
+# the service falls back to. The job runs inside the real image, so it tests the
+# pinned torch 2.1.2 / dgl 2.1.0 / dgllife stack rather than a fresh install.
+#
+# The converted checkpoint is kept as a build artifact. That is deliberate: the
+# copy that goes to the mirror should come out of a reproducible run from a
+# licence-clean source, not off someone's laptop.
+#
+# amd64 on a native runner, because the conversion is architecture-independent
+# and arm64-check.yml already covers the other architecture's install path.
+
+name: gin-checkpoint
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild-checkpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Anonymous pulls share the runner's IP rate limit. The token is
+      # pull-only. On a fork PR the secret is absent, the step is skipped, and
+      # the base-image pull falls back to the anonymous limit.
+      - name: Log in to Docker Hub
+        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # load: true puts the image in the local daemon so the next step can run
+      # it. push: false — this job never publishes.
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: addie-models:gin-check
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Fetches the pinned upstream file, checks its sha256, renames its 57
+      # tensors, loads them into dgllife's GIN with strict=True and runs a
+      # forward pass. Any mismatch exits non-zero.
+      - name: Rebuild and verify the checkpoint
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            --entrypoint python3 \
+            addie-models:gin-check \
+            scripts/build_gin_checkpoint.py --out /work/gin_supervised_masking.pth
+
+      - name: Upload the converted checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: gin_supervised_masking
+          path: gin_supervised_masking.pth
+          retention-days: 90
+          if-no-files-found: error
