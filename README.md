@@ -55,54 +55,8 @@ curl -s -X POST http://localhost:8025/addie/process \
 | `PORT` | `8025` | HTTP port |
 | `MODEL_PREFIX` | `production/` | Base-model key prefix within the weights store |
 | `MODEL_BUCKET` | — | S3 bucket (only when `STORAGE_BACKEND=S3`) |
-| `TDC_USE_GIN` | `true` | Include the 300-dim GIN embedding in the TDC feature vector |
-| `GIN_CHECKPOINT_PATH` | — | Path to a cached `gin_supervised_masking_pre_trained.pth` (see below) |
-| `DGL_REPO` | `https://data.dgl.ai/` | Root dgllife downloads from; point at a mirror (see below) |
-
-### The GIN checkpoint
-
-Nine TDC heads are MapLight+GIN models trained on a 2874-feature vector whose last
-300 dimensions are a GIN supervised-masking graph embedding. `dgllife` fetches that
-checkpoint from `data.dgl.ai`, **which no longer resolves — the whole `dgl.ai` domain
-is NXDOMAIN.** Without the checkpoint the featurizer emits 2574 features and CatBoost
-rejects the pool (`Feature 2574 is present in model but not in pool`), so those heads
-and everything aggregating them return null while `/health` still reports healthy.
-
-If you have a copy of `gin_supervised_masking_pre_trained.pth` (7,454,321 bytes,
-sha256 `a43274c2…b54fb8`), point `GIN_CHECKPOINT_PATH` at it:
-
-```bash
-GIN_CHECKPOINT_PATH=~/.cache/addie-models/gin_supervised_masking_pre_trained.pth \
-  python main.py
-```
-
-It is also picked up automatically from the working directory or from beside the
-module. With no copy available the service still boots and logs why those endpoints
-are unavailable — it does not substitute a zero embedding.
-
-**If a mirror exists, use `DGL_REPO` instead.** `dgl.data.utils._get_dgl_url` reads
-that variable before falling back to the dead host and simply concatenates it with
-the asset's own path, so a mirror only redirects if it reproduces
-`dgllife/pre_trained/` under its root — on Hugging Face,
-`DGL_REPO=https://huggingface.co/<org>/<repo>/resolve/main/` with the file stored at
-`dgllife/pre_trained/gin_supervised_masking.pth`. Laid out that way one variable
-covers every other dgllife asset, not just this checkpoint.
-
-A cached checkpoint wins over a mirror, deliberately: it is cheaper, and it is the
-only route an offline or air-gapped install has.
-
-**Provenance.** These weights are the checkpoint from
-[snap-stanford/pretrain-gnns](https://github.com/snap-stanford/pretrain-gnns)
-(Hu et al., *Strategies for Pre-training Graph Neural Networks*, ICLR 2020), **MIT**,
-at `chem/model_gin/supervised_masking.pth` — 7,452,448 bytes, sha256
-`375cd40af9f21d2a92ed1acbdea9efad14254c36703bb0e3a7e433e09e624ce1`. The file
-dgl-lifesci hosted is a renamed repack of exactly those tensors wrapped in
-`model_state_dict`, so it is 1,873 bytes larger and shares no key names — a checksum
-comparison proves nothing, but pairing the tensors by dtype, shape and exact value
-matches all 57 with none left over. `load_state_dict` on the upstream file fails on
-every key, so fetching from upstream needs a key-translation step; dgl-lifesci itself
-is Apache-2.0, but redistribution of the weights is governed by the upstream MIT
-licence.
+| `GIN_CHECKPOINT_PATH` | — | Path to an already-built `gin_supervised_masking_pre_trained.pth`; used before any download. |
+| `DGL_REPO` | `https://data.dgl.ai/` | Root dgllife downloads pretrained checkpoints from. The default host no longer resolves — see [GIN embeddings](#gin-embeddings-and-the-datadglai-outage). |
 
 ## Model coverage
 
@@ -110,6 +64,81 @@ licence.
 - **TDC SOTA overlay (22):** CYP (Veith) + substrate, clearance (hepatocyte/microsome), DILI, hERG, Caco-2, HIA, bioavailability, lipophilicity, solubility, BBB, PPBR, VDss, half-life, LD50, P-gp substrate. Five endpoints are 5-seed ensembles that meet or beat the published TDC leaderboard.
 
 See the [model card](https://huggingface.co/NovoMCP/addie-models) for per-endpoint training data and attribution.
+
+## GIN embeddings and the data.dgl.ai outage
+
+Nine TDC heads add a 300-wide GIN graph embedding to their features, loaded with
+`load_pretrained('gin_supervised_masking')` from `dgl-lifesci`. That call fetches
+`dgllife/pre_trained/gin_supervised_masking.pth` from `data.dgl.ai`, and the whole
+`dgl.ai` domain no longer resolves, so the embedding has been unavailable since it
+went down. `dgl-lifesci` itself has had no release since 2023.
+
+The weights are not lost. `dgl-lifesci` repackaged them from the paper they come
+from — Hu et al., *Strategies for Pre-training Graph Neural Networks*, ICLR 2020 —
+whose repository is MIT-licensed and still publishes the checkpoints in-repo:
+
+| | |
+|---|---|
+| Source | [`snap-stanford/pretrain-gnns`](https://github.com/snap-stanford/pretrain-gnns) |
+| Path | `chem/model_gin/supervised_masking.pth` |
+| Pinned commit | `6e69a06692b6870fbb381f336131314a42a0e983` |
+| Size | 7,452,448 bytes |
+| sha256 | `375cd40af9f21d2a92ed1acbdea9efad14254c36703bb0e3a7e433e09e624ce1` |
+| Licence | MIT |
+
+The file dgllife served was that checkpoint with its keys renamed, so the two are
+not byte-identical and no hash relates them. Upstream publishes no checksum of
+its own either — `dgl-lifesci` called `download()` without `sha1_hash`, so the
+file was never verified on the way in.
+
+**Rebuilding it.** `scripts/build_gin_checkpoint.py` fetches the pinned file,
+checks its sha256, renames its 57 tensors to the names dgllife's `GIN` declares,
+and loads the result into that model with `strict=True`:
+
+```bash
+python3 scripts/build_gin_checkpoint.py --out gin_supervised_masking.pth
+```
+
+The strict load is the proof. A wrong key map cannot load strictly, and the
+forward pass that follows shows the weights give a finite, non-zero embedding
+rather than the zeros the service falls back to. The `gin-checkpoint` workflow
+runs this inside the built image on every pull request and keeps the result as a
+build artifact, so the copy that reaches a mirror comes from a reproducible run.
+
+**Serving it.** Writing the file next to the service is not enough: `dgl`'s
+`download()` defaults to `overwrite=True` and `dgl-lifesci` does not override it,
+so a pre-placed file is overwritten and the dead host is contacted anyway. Point
+`DGL_REPO` at a mirror instead. It is concatenated with the asset path, so the
+mirror has to reproduce that path under its root:
+
+```bash
+DGL_REPO=https://huggingface.co/NovoMCP/addie-models/resolve/main/
+# serving .../resolve/main/dgllife/pre_trained/gin_supervised_masking.pth
+```
+
+One variable then covers every other dgllife asset, not just this checkpoint.
+
+**Offline installs use a cached copy.** Both routes above still need a reachable
+host: rebuilding fetches from GitHub, and `DGL_REPO` fetches from the mirror. An
+air-gapped or offline install has neither, and dgllife cannot fall back to a file
+it already has — `dgl.data.utils.download` defaults to `overwrite=True`, so it
+re-downloads on every boot *before* `torch.load` reads that same path, and dies at
+the network without consulting the copy on disk.
+
+So a checkpoint that is already present is used before anything is fetched. Point
+`GIN_CHECKPOINT_PATH` at one, or leave it in the working directory or beside the
+module:
+
+```bash
+GIN_CHECKPOINT_PATH=~/.cache/addie-models/gin_supervised_masking_pre_trained.pth \
+  python main.py
+```
+
+A present checkpoint wins over `DGL_REPO` deliberately — it is cheaper, and it is
+the only route an offline install has. With no checkpoint anywhere the download
+still runs and still fails, and the warning names both routes; the GIN features are
+left out rather than filled with zeros, so the affected heads return null instead of
+a plausible wrong number.
 
 ## Testing
 

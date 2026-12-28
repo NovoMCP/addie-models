@@ -53,3 +53,19 @@ Therapeutics Data Commons (benchmark splits)
   Huang, K. et al. "Therapeutics Data Commons: Machine Learning Datasets and
   Tasks for Drug Discovery and Development." NeurIPS (2021).
   https://tdcommons.ai/
+
+--------------------------------------------------------------------------------
+Third-party model weights
+--------------------------------------------------------------------------------
+
+Pretrained GIN graph encoder (gin_supervised_masking)
+  Hu, W., Liu, B., Gomes, J., Zitnik, M., Liang, P., Pande, V., Leskovec, J.
+  "Strategies for Pre-training Graph Neural Networks." ICLR 2020.
+  https://github.com/snap-stanford/pretrain-gnns  — MIT License.
+  Used for the 300-dimensional graph embedding added to nine TDC endpoints.
+  Redistributed copies are rebuilt from chem/model_gin/supervised_masking.pth at
+  commit 6e69a06692b6870fbb381f336131314a42a0e983,
+  sha256 375cd40af9f21d2a92ed1acbdea9efad14254c36703bb0e3a7e433e09e624ce1,
+  by scripts/build_gin_checkpoint.py. The key names are changed to match the
+  model declared by dgl-lifesci (Apache-2.0, Amazon); the weights are unchanged
+  and remain under the MIT License above.
