@@ -577,10 +577,15 @@ class MolecularFeaturizer:
                 logger.warning("dgllife not available, disabling GIN embeddings")
                 self.use_gin = False
 
-    def featurize(self, smiles: str) -> Optional[np.ndarray]:
+    def featurize(self, smiles: str, notes: Optional[List[str]] = None) -> Optional[np.ndarray]:
         """
         Compute full feature vector for a single SMILES.
         Returns None for invalid SMILES.
+
+        `notes` is an optional list this appends to when a feature block could
+        not be computed and a placeholder was used in its place. It is how a
+        caller tells a real feature vector from one that is the right width but
+        not the right content; see issue #11.
         """
         # Check cache first
         if self.cache_dir:
@@ -610,14 +615,18 @@ class MolecularFeaturizer:
 
         # 5. GIN supervised masking embeddings (300, optional)
         if self.use_gin:
-            gin_emb = self._gin_embedding(smiles)
+            gin_emb = self._gin_embedding(smiles, notes=notes)
             if gin_emb is not None:
                 features.append(gin_emb)
 
         result = np.concatenate(features)
 
-        # Cache result
-        if self.cache_dir:
+        # Cache result — but never a degraded one. A zero-substituted GIN block
+        # is indistinguishable from a real vector once it is on disk, so caching
+        # it turns one transient failure into a permanent wrong answer for this
+        # molecule: every later boot loads the zeros from cache and skips the
+        # featurizer that would now succeed. Recomputing is the cheaper mistake.
+        if self.cache_dir and not notes:
             self._save_cached(smiles, result)
 
         return result
@@ -763,7 +772,7 @@ class MolecularFeaturizer:
         finally:
             dgllife_pretrain.download = original_download
 
-    def _gin_embedding(self, smiles: str) -> Optional[np.ndarray]:
+    def _gin_embedding(self, smiles: str, notes: Optional[List[str]] = None) -> Optional[np.ndarray]:
         """GIN supervised masking embedding (300 dims) via DGL-Life.
 
         Uses the same pretrained model and featurization as the benchmark
@@ -794,6 +803,12 @@ class MolecularFeaturizer:
 
             mol = Chem.MolFromSmiles(smiles)
             if mol is None:
+                # Unreachable by way of featurize, which parses the SMILES
+                # itself and returns None before reaching this. Kept for a
+                # direct call, and because "unreachable" is a property of
+                # today's caller rather than of this method.
+                if notes is not None:
+                    notes.append("gin")
                 # Zeros keep the vector 2874 wide; returning None would drop the
                 # block entirely and hand the heads 2574 features. The zeros are
                 # a plausible-looking value, so say so rather than pass silently
@@ -821,6 +836,8 @@ class MolecularFeaturizer:
         except Exception as exc:
             # Same reasoning as above: the width has to hold, so this cannot
             # return None. It can refuse to be quiet about it (issue #11).
+            if notes is not None:
+                notes.append("gin")
             logger.warning(
                 f"GIN embedding failed for {smiles!r}: {exc}. Substituting 300 zeros; "
                 "the MapLight+GIN heads will answer from a degraded feature vector."
@@ -1117,7 +1134,8 @@ class TDCSOTAPredictor:
         errors = {}  # per-endpoint failure reasons, surfaced so a null isn't silent
 
         # Compute features once (shared by all MapLight/MapLight+GNN models)
-        features = self.featurizer.featurize(smiles)
+        degraded: List[str] = []
+        features = self.featurizer.featurize(smiles, notes=degraded)
         if features is None:
             logger.error(f"Could not featurize SMILES: {smiles[:50]}")
             return {"error": "Invalid SMILES", "smiles": smiles}
@@ -1185,6 +1203,12 @@ class TDCSOTAPredictor:
                 errors[endpoint_name] = f"{type(e).__name__}: {e}"
 
         results["_provenance"] = provenance
+        # Which feature blocks were substituted rather than computed. Present
+        # only when something was, so a caller reading this key at all knows the
+        # vector behind these numbers was not the one the heads were trained on
+        # (issue #11).
+        if degraded:
+            results["_degraded_features"] = sorted(set(degraded))
         if errors:
             results["_errors"] = errors
         return results

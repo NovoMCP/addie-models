@@ -114,6 +114,14 @@ class MoleculeResult(BaseModel):
     descriptors: Optional[Dict[str, float]]
     confidence: Optional[Dict[str, float]]
     error: Optional[str]
+    # Feature blocks that were substituted rather than computed for this
+    # molecule — currently only "gin", when the GIN embedding failed and 300
+    # zeros stood in to keep the vector 2874 wide. Absent when nothing was
+    # substituted, so its presence is the signal: these predictions came from a
+    # vector the heads were not trained on, and the MapLight+GIN endpoints in
+    # particular should be read as degraded rather than wrong-but-trustworthy.
+    # A load failure is different and already reports null (issue #11).
+    degraded_features: Optional[List[str]] = None
 
 class BatchResponse(BaseModel):
     results: List[MoleculeResult]
@@ -1031,13 +1039,14 @@ def process_molecule(molecule: Molecule, include_descriptors: bool, include_conf
                     error=f"TDC prediction failed: {tdc_results.get('error')}"
                 )
             tdc_results.pop('_provenance', None)
+            tdc_degraded = tdc_results.pop('_degraded_features', None)
             # Calculate aggregates
             standardizer = ADDIEStandardizer()
             tdc_results.update(standardizer._calculate_aggregates(tdc_results))
             return MoleculeResult(
                 id=molecule.id, smiles=molecule.smiles,
                 predictions=tdc_results, descriptors=None, confidence=None,
-                error=None
+                error=None, degraded_features=tdc_degraded
             )
         except Exception as e:
             return MoleculeResult(
@@ -1138,12 +1147,17 @@ def process_molecule(molecule: Molecule, include_descriptors: bool, include_conf
 
     # Merge TDC SOTA predictions (already use standardized field names)
     per_model_errors: Dict[str, str] = {}
+    # Bound before the branch: the assignment below sits inside a try that does
+    # not run when TDC is unavailable, and the return at the end of this
+    # function reads it unconditionally.
+    tdc_degraded: Optional[List[str]] = None
     if TDC_PREDICTOR is not None:
         try:
             tdc_results = tdc_precomputed if tdc_precomputed is not None else TDC_PREDICTOR.predict(molecule.smiles)
             if 'error' not in tdc_results:
                 # Remove provenance + per-endpoint error metadata before merging
                 tdc_provenance = tdc_results.pop('_provenance', {})
+                tdc_degraded = tdc_results.pop('_degraded_features', None)
                 tdc_errors = tdc_results.pop('_errors', {})
                 # Surface per-endpoint failures so a per-molecule model error
                 # (e.g. dili → hepatotoxicity for aspirin) isn't silently dropped.
@@ -1194,7 +1208,8 @@ def process_molecule(molecule: Molecule, include_descriptors: bool, include_conf
         predictions=predictions,
         descriptors=descriptors,
         confidence=confidence,
-        error=error_message
+        error=error_message,
+        degraded_features=tdc_degraded
     )
 
 @app.on_event("startup")

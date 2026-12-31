@@ -155,11 +155,26 @@ left out rather than filled with zeros, so the affected heads return null instea
 a plausible wrong number.
 
 That describes **loading** the checkpoint. Once it has loaded, a failure on an
-individual molecule — an unparseable SMILES, or an error during featurisation —
-still substitutes 300 zeros, because returning nothing would hand the heads a
-2574-wide vector where they expect 2874. Those substitutions are logged with the
-SMILES and the reason, but the affected prediction is a number rather than a
-null. Issue #11 tracks what that case should do instead.
+individual molecule — an error during featurisation — still substitutes 300
+zeros, because returning nothing would hand the heads a 2574-wide vector where
+they expect 2874. The prediction is therefore a number rather than a null, and
+two things make that visible rather than silent:
+
+- the substitution is logged with the SMILES and the reason, and
+- the molecule's result carries `degraded_features: ["gin"]`. The field is
+  absent when nothing was substituted, so its presence is the signal.
+
+```json
+{
+  "id": "mol-1",
+  "predictions": { "...": "..." },
+  "degraded_features": ["gin"]
+}
+```
+
+A degraded vector is also **never cached**. Caching one would turn a single
+transient failure into a permanent wrong answer for that molecule: every later
+boot would load the zeros from disk and skip the featurizer that now works.
 
 ## Testing
 
