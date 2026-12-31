@@ -55,6 +55,7 @@ curl -s -X POST http://localhost:8025/addie/process \
 | `PORT` | `8025` | HTTP port |
 | `MODEL_PREFIX` | `production/` | Base-model key prefix within the weights store |
 | `MODEL_BUCKET` | — | S3 bucket (only when `STORAGE_BACKEND=S3`) |
+| `GIN_CHECKPOINT_PATH` | — | Path to an already-built `gin_supervised_masking_pre_trained.pth`; used before any download. |
 | `DGL_REPO` | `https://data.dgl.ai/` | Root dgllife downloads pretrained checkpoints from. The default host no longer resolves — see [GIN embeddings](#gin-embeddings-and-the-datadglai-outage). |
 
 ## Model coverage
@@ -121,6 +122,35 @@ workflow loads it through `DGL_REPO` on every pull request — so the route is
 checked, not merely described.
 
 One variable then covers every other dgllife asset, not just this checkpoint.
+
+**Offline installs use a cached copy.** Both routes above still need a reachable
+host: rebuilding fetches from GitHub, and `DGL_REPO` fetches from the mirror. An
+air-gapped or offline install has neither, and dgllife cannot fall back to a file
+it already has — `dgl.data.utils.download` defaults to `overwrite=True`, so it
+re-downloads on every boot *before* `torch.load` reads that same path, and dies at
+the network without consulting the copy on disk.
+
+So a checkpoint that is already present is used before anything is fetched. Point
+`GIN_CHECKPOINT_PATH` at one, or leave it in the working directory or beside the
+module:
+
+```bash
+GIN_CHECKPOINT_PATH=~/.cache/addie-models/gin_supervised_masking_pre_trained.pth \
+  python main.py
+```
+
+A present checkpoint wins over `DGL_REPO` deliberately — it is cheaper, and it is
+the only route an offline install has. With no checkpoint anywhere the download
+still runs and still fails, and the warning names both routes; the GIN features are
+left out rather than filled with zeros, so the affected heads return null instead of
+a plausible wrong number.
+
+That describes **loading** the checkpoint. Once it has loaded, a failure on an
+individual molecule — an unparseable SMILES, or an error during featurisation —
+still substitutes 300 zeros, because returning nothing would hand the heads a
+2574-wide vector where they expect 2874. Those substitutions are logged with the
+SMILES and the reason, but the affected prediction is a number rather than a
+null. Issue #11 tracks what that case should do instead.
 
 ## Testing
 

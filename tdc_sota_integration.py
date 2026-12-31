@@ -31,8 +31,10 @@ import os
 import json
 import logging
 import hashlib
+import shutil
 import warnings
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, field
@@ -41,6 +43,11 @@ from enum import Enum
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# Filename dgllife gives the GIN supervised-masking checkpoint it downloads.
+# Kept here because the upstream host is gone and a cached copy is now the only
+# way to obtain it — see MolecularFeaturizer._gin_checkpoint_from_cache.
+GIN_CHECKPOINT_NAME = 'gin_supervised_masking_pre_trained.pth'
 
 
 # =============================================================================
@@ -681,6 +688,81 @@ class MolecularFeaturizer:
         except Exception:
             return np.zeros(len(self._descriptor_names), dtype=np.float32)
 
+    def _find_gin_checkpoint(self) -> Optional[Path]:
+        """Locate an already-downloaded GIN checkpoint, if there is one.
+
+        Searched in order: `GIN_CHECKPOINT_PATH`, the configured cache dir, the
+        working directory (where dgllife drops it), and next to this module.
+        """
+        candidates: List[Path] = []
+        env_path = os.environ.get('GIN_CHECKPOINT_PATH')
+        if env_path:
+            candidates.append(Path(env_path).expanduser())
+        if self.cache_dir:
+            candidates.append(self.cache_dir / GIN_CHECKPOINT_NAME)
+        candidates.append(Path.cwd() / GIN_CHECKPOINT_NAME)
+        candidates.append(Path(__file__).resolve().parent / GIN_CHECKPOINT_NAME)
+        for candidate in candidates:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        return None
+
+    @contextmanager
+    def _gin_checkpoint_from_cache(self):
+        """Let `load_pretrained` find a cached checkpoint instead of downloading.
+
+        dgllife fetches the checkpoint with `dgl.data.utils.download`, whose
+        `overwrite` defaults to True — so it re-downloads on every boot even
+        when the file is already on disk, then `torch.load`s that same path.
+        The host it downloads from, `data.dgl.ai`, no longer resolves (the whole
+        `dgl.ai` domain is NXDOMAIN), so that request now always fails and takes
+        the GIN embedding with it.
+
+        This makes the download a no-op when the destination already exists, and
+        otherwise seeds the destination from a cached copy found elsewhere. With
+        neither, the original download still runs and still fails, and that
+        failure is reported rather than papered over: `use_gin` goes false and
+        the embedding is omitted for every molecule, so the heads trained on it
+        return null.
+
+        That applies to loading the checkpoint. A failure on an individual
+        molecule, once the model has loaded, still substitutes zeros to keep the
+        feature vector 2874 wide — logged, but not null. See issue #11.
+        """
+        import dgllife.model.pretrain as dgllife_pretrain
+
+        cached = self._find_gin_checkpoint()
+        original_download = dgllife_pretrain.download
+
+        def download_or_use_cached(url, path=None, **kwargs):
+            # dgllife always passes `path`; the fallback is defensive only. It
+            # assumes a file path, so were a future dgllife to pass a DIRECTORY
+            # the is_file() test below would be false and the copy would land on
+            # the directory's own name.
+            destination = Path(path) if path else Path(str(url).rsplit('/', 1)[-1])
+            if destination.is_file() and destination.stat().st_size > 0:
+                logger.info(f"Using GIN checkpoint already at {destination}")
+                return
+            if cached is not None:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                if cached.resolve() != destination.resolve():
+                    shutil.copyfile(cached, destination)
+                logger.info(f"Seeded GIN checkpoint at {destination} from {cached}")
+                return
+            # Nothing cached: fall through to the real download. `_get_dgl_url`
+            # reads DGL_REPO before falling back to the dead host, so pointing
+            # that at a mirror which reproduces the `dgllife/pre_trained/` path
+            # works here untouched — and fixes every other dgllife asset too,
+            # not just this one. A cached copy wins over a mirror on purpose:
+            # it is cheaper and it is the only route an offline install has.
+            return original_download(url, path=path, **kwargs)
+
+        dgllife_pretrain.download = download_or_use_cached
+        try:
+            yield
+        finally:
+            dgllife_pretrain.download = original_download
+
     def _gin_embedding(self, smiles: str) -> Optional[np.ndarray]:
         """GIN supervised masking embedding (300 dims) via DGL-Life.
 
@@ -693,11 +775,17 @@ class MolecularFeaturizer:
         if self._gin_transformer is None:
             try:
                 from dgllife.model import load_pretrained
-                self._gin_transformer = load_pretrained('gin_supervised_masking')
+                with self._gin_checkpoint_from_cache():
+                    self._gin_transformer = load_pretrained('gin_supervised_masking')
                 self._gin_transformer.eval()
                 logger.info("Loaded GIN supervised masking model (DGL-Life)")
             except Exception as e:
-                logger.warning(f"Failed to load GIN model: {e}")
+                logger.warning(
+                    f"Failed to load GIN model: {e}. The GIN embedding is 300 of the "
+                    f"2874 features the MapLight+GIN heads were trained on, so those "
+                    f"endpoints will return null. Point GIN_CHECKPOINT_PATH at a cached "
+                    f"checkpoint, or DGL_REPO at a mirror — see the README."
+                )
                 self.use_gin = False
                 return None
 
@@ -706,6 +794,15 @@ class MolecularFeaturizer:
 
             mol = Chem.MolFromSmiles(smiles)
             if mol is None:
+                # Zeros keep the vector 2874 wide; returning None would drop the
+                # block entirely and hand the heads 2574 features. The zeros are
+                # a plausible-looking value, so say so rather than pass silently
+                # (issue #11).
+                logger.warning(
+                    f"GIN embedding unavailable for {smiles!r}: RDKit could not parse it. "
+                    "Substituting 300 zeros; the MapLight+GIN heads will answer from a "
+                    "degraded feature vector."
+                )
                 return np.zeros(300, dtype=np.float32)
 
             g = mol_to_bigraph(
@@ -721,7 +818,13 @@ class MolecularFeaturizer:
                 # Mean pool over nodes → 300-dim graph embedding
                 embedding = node_repr.mean(dim=0).numpy()
             return embedding.astype(np.float32)
-        except Exception:
+        except Exception as exc:
+            # Same reasoning as above: the width has to hold, so this cannot
+            # return None. It can refuse to be quiet about it (issue #11).
+            logger.warning(
+                f"GIN embedding failed for {smiles!r}: {exc}. Substituting 300 zeros; "
+                "the MapLight+GIN heads will answer from a degraded feature vector."
+            )
             return np.zeros(300, dtype=np.float32)
 
     # -- Caching --
