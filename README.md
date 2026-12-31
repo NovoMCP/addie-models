@@ -140,6 +140,13 @@ still runs and still fails, and the warning names both routes; the GIN features 
 left out rather than filled with zeros, so the affected heads return null instead of
 a plausible wrong number.
 
+That describes **loading** the checkpoint. Once it has loaded, a failure on an
+individual molecule — an unparseable SMILES, or an error during featurisation —
+still substitutes 300 zeros, because returning nothing would hand the heads a
+2574-wide vector where they expect 2874. Those substitutions are logged with the
+SMILES and the reason, but the affected prediction is a number rather than a
+null. Issue #11 tracks what that case should do instead.
+
 ## Testing
 
 ```bash

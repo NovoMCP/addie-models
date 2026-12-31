@@ -720,8 +720,14 @@ class MolecularFeaturizer:
 
         This makes the download a no-op when the destination already exists, and
         otherwise seeds the destination from a cached copy found elsewhere. With
-        neither, the original download still runs and still fails — the failure
-        is reported, never papered over with a zero embedding.
+        neither, the original download still runs and still fails, and that
+        failure is reported rather than papered over: `use_gin` goes false and
+        the embedding is omitted for every molecule, so the heads trained on it
+        return null.
+
+        That applies to loading the checkpoint. A failure on an individual
+        molecule, once the model has loaded, still substitutes zeros to keep the
+        feature vector 2874 wide — logged, but not null. See issue #11.
         """
         import dgllife.model.pretrain as dgllife_pretrain
 
@@ -788,6 +794,15 @@ class MolecularFeaturizer:
 
             mol = Chem.MolFromSmiles(smiles)
             if mol is None:
+                # Zeros keep the vector 2874 wide; returning None would drop the
+                # block entirely and hand the heads 2574 features. The zeros are
+                # a plausible-looking value, so say so rather than pass silently
+                # (issue #11).
+                logger.warning(
+                    f"GIN embedding unavailable for {smiles!r}: RDKit could not parse it. "
+                    "Substituting 300 zeros; the MapLight+GIN heads will answer from a "
+                    "degraded feature vector."
+                )
                 return np.zeros(300, dtype=np.float32)
 
             g = mol_to_bigraph(
@@ -803,7 +818,13 @@ class MolecularFeaturizer:
                 # Mean pool over nodes → 300-dim graph embedding
                 embedding = node_repr.mean(dim=0).numpy()
             return embedding.astype(np.float32)
-        except Exception:
+        except Exception as exc:
+            # Same reasoning as above: the width has to hold, so this cannot
+            # return None. It can refuse to be quiet about it (issue #11).
+            logger.warning(
+                f"GIN embedding failed for {smiles!r}: {exc}. Substituting 300 zeros; "
+                "the MapLight+GIN heads will answer from a degraded feature vector."
+            )
             return np.zeros(300, dtype=np.float32)
 
     # -- Caching --
