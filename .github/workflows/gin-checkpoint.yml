@@ -78,6 +78,25 @@ jobs:
             addie-models:gin-check \
             scripts/build_gin_checkpoint.py --out /work/gin_supervised_masking.pth
 
+      # The mirror is the route the service actually takes: _get_dgl_url reads
+      # DGL_REPO before the dead host, so this is load_pretrained doing its own
+      # download, unpatched, against the published copy. It is the one step the
+      # rebuild above cannot assert — that dgllife finds the file, not merely
+      # that the file is correct.
+      - name: Load the checkpoint through DGL_REPO
+        run: |
+          docker run --rm \
+            -e DGL_REPO=https://huggingface.co/NovoMCP/addie-models/resolve/main/ \
+            -w /tmp \
+            --entrypoint python3 \
+            addie-models:gin-check -c '
+          from dgllife.model import load_pretrained
+          model = load_pretrained("gin_supervised_masking")
+          total = sum(p.numel() for p in model.parameters())
+          print("loaded", total, "parameters")
+          assert total == 1857900, f"expected 1857900 parameters, got {total}"
+          '
+
       - name: Upload the converted checkpoint
         uses: actions/upload-artifact@v4
         with:
