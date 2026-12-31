@@ -91,8 +91,12 @@ jobs:
         run: |
           # tests/ is not copied into the image — mounted read-only rather
           # than shipped, so the runtime image stays what it was.
+          # PYTHONPATH, not -w: python puts the *script's* directory on
+          # sys.path, not the working directory, so /app/tests is importable
+          # from here and /app is not.
           docker run --rm \
             -v "$PWD/tests:/app/tests:ro" \
+            -e PYTHONPATH=/app \
             -w /app \
             --entrypoint python3 \
             addie-models:gin-check tests/test_degraded_features.py
