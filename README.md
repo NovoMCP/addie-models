@@ -115,6 +115,11 @@ DGL_REPO=https://huggingface.co/NovoMCP/addie-models/resolve/main/
 # serving .../resolve/main/dgllife/pre_trained/gin_supervised_masking.pth
 ```
 
+**That mirror is published.** The checkpoint is in the weights repo at that path,
+rebuilt by the script above from the MIT upstream, and the `gin-checkpoint`
+workflow loads it through `DGL_REPO` on every pull request — so the route is
+checked, not merely described.
+
 One variable then covers every other dgllife asset, not just this checkpoint.
 
 ## Testing
