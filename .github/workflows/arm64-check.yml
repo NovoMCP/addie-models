@@ -1,0 +1,57 @@
+# arm64-check — build the image for linux/arm64 on every pull request.
+#
+# Why this exists: docker-publish.yml runs on main, on a release and on manual
+# dispatch, so no pull request has ever built this image. An install path that
+# only exists on arm64 was therefore invisible until it reached users — which is
+# how the data.dgl.ai outage took the arm64 half of every publish down (see #6
+# and #7). This job builds the real Dockerfile for arm64 and pushes nothing.
+#
+# Native arm64 runner rather than QEMU: emulated wheel installs of torch take
+# tens of minutes, and a native runner needs no binfmt handler, so the Docker
+# Hub login below covers only the base-image pull. ubuntu-24.04-arm is free for
+# public repositories. docker-publish.yml stays on QEMU because it has to emit
+# both architectures in one manifest.
+#
+# Runs on every pull request, with no paths filter, so the check is always
+# reported and is safe to make a required status check.
+
+name: arm64-check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Anonymous pulls share the runner's IP rate limit. The token is
+      # pull-only. On a fork PR the secret is absent, the step is skipped, and
+      # the base-image pull falls back to the anonymous limit.
+      - name: Log in to Docker Hub
+        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # push: false — this job never publishes. The image's own layers run the
+      # dgl + graphbolt import, so a torch/dgl skew fails the build here.
+      - name: Build for linux/arm64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
