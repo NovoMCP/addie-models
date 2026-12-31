@@ -83,6 +83,20 @@ jobs:
       # download, unpatched, against the published copy. It is the one step the
       # rebuild above cannot assert — that dgllife finds the file, not merely
       # that the file is correct.
+      # Issue #11: a failed embedding substitutes zeros to hold the vector
+      # width, which is invisible in a result. This asserts the substitution is
+      # reported to the caller and never written to the feature cache, where it
+      # would outlive the failure that caused it.
+      - name: A degraded feature vector is reported and not cached
+        run: |
+          # tests/ is not copied into the image — mounted read-only rather
+          # than shipped, so the runtime image stays what it was.
+          docker run --rm \
+            -v "$PWD/tests:/app/tests:ro" \
+            -w /app \
+            --entrypoint python3 \
+            addie-models:gin-check tests/test_degraded_features.py
+
       - name: Load the checkpoint through DGL_REPO
         run: |
           docker run --rm \
