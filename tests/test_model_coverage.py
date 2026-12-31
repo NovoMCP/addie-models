@@ -168,6 +168,10 @@ def call_process() -> dict:
         "include_descriptors": False,
         "include_confidence": False,
         "enhanced_mode": True,
+        # Explicit: tdc_only narrows the response to the TDC predictions alone,
+        # which is fewer fields than the boot probe counted. The n_heads check
+        # below compares against a full response, so keep this false.
+        "tdc_only": False,
     }
     req = urllib.request.Request(
         f"{SERVICE_URL}/addie/process",
@@ -241,7 +245,34 @@ def main() -> int:
     if health is not None:
         print(f"\nresponse model_count: {health}")
 
-    if missing or bad_values:
+    # Weights provenance. `model_revision` may legitimately be absent (S3/Azure
+    # backends have no revision), so it is reported, not asserted.
+    #
+    # `n_heads` is counted at boot from a full probe, so it is the number of
+    # fields a FULL response carries. That is what this request asks for — see
+    # `tdc_only: False` in call_process. A tdc_only request legitimately returns
+    # fewer fields, and comparing those for equality would fail the test for a
+    # supported mode rather than for any drift (issue #10). Against a full
+    # response the comparison still catches what it exists for: a stale snapshot
+    # serving fewer heads than the stamp claims.
+    stamp_errors = []
+    revision = data.get("model_revision")
+    n_heads = data.get("n_heads")
+    print(f"weights revision:     {revision if revision else 'unknown (no revision for this backend)'}")
+    print(f"n_heads (stamped):    {n_heads if n_heads is not None else 'unknown'}")
+    if n_heads is None:
+        stamp_errors.append("n_heads missing from the response — boot probe did not run")
+    elif n_heads != len(present):
+        stamp_errors.append(
+            f"n_heads={n_heads} disagrees with this full response's {len(present)} "
+            f"prediction fields — the boot stamp has drifted from what is served"
+        )
+    if stamp_errors:
+        print(f"STAMP ({len(stamp_errors)}):")
+        for why in stamp_errors:
+            print(f"  - {why}")
+
+    if missing or bad_values or stamp_errors:
         print("\nFAIL")
         return 1
     print("\nPASS")
